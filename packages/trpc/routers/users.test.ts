@@ -28,7 +28,12 @@ import {
   setUserPassword,
   verifyPasswordHash,
 } from "../auth";
-import { createTestUser, defaultBeforeEach, getApiCaller } from "../testUtils";
+import {
+  createTestUser,
+  defaultBeforeEach,
+  getApiCaller,
+  getTestQueueMocks,
+} from "../testUtils";
 
 // Mock server config with email settings
 vi.mock("@karakeep/shared/config", async (original) => {
@@ -98,6 +103,7 @@ describe("User Routes", () => {
       where: eq(users.id, user.id),
     });
     expect(dbUser?.emailVerified).toBe(false);
+    expect(dbUser?.bookmarkClickAction).toBe("expand_bookmark_preview");
 
     // The password lives in a credential account, hashed
     const userAccounts = await db
@@ -253,7 +259,7 @@ describe("User Routes", () => {
     const settings = await caller.users.settings();
     // The default settings
     expect(settings).toEqual({
-      bookmarkClickAction: "open_original_link",
+      bookmarkClickAction: "expand_bookmark_preview",
       archiveDisplayBehaviour: "show",
       timezone: "UTC",
       backupsEnabled: false,
@@ -319,6 +325,27 @@ describe("User Routes", () => {
     await expect(() => caller.users.updateSettings({})).rejects.toThrow(
       /No settings provided/,
     );
+  });
+
+  test<CustomTestContext>("update profile name", async ({ db }) => {
+    const user = await createTestUser(db, {
+      name: "Test User",
+      email: "testprofile@test.com",
+      password: "pass1234",
+    });
+    const caller = getApiCaller(db, user.id);
+
+    await caller.users.updateProfile({ name: "  New Name  " });
+    const whoami = await caller.users.whoami();
+    expect(whoami.name).toEqual("New Name");
+    expect(whoami.email).toEqual("testprofile@test.com");
+
+    await expect(() =>
+      caller.users.updateProfile({ name: "   " }),
+    ).rejects.toThrow(/Name can't be empty/);
+    await expect(() =>
+      caller.users.updateProfile({ name: "<script>hi</script>" }),
+    ).rejects.toThrow(/invalid characters/);
   });
 
   test<CustomTestContext>("user stats - empty user", async ({ db }) => {
@@ -706,6 +733,9 @@ describe("User Routes", () => {
         password: "pass1234",
       });
       const caller = getApiCaller(db, user.id, user.email, user.role || "user");
+      const { searchIndexingEnqueue, embeddingsEnqueue } = getTestQueueMocks();
+      searchIndexingEnqueue.mockClear();
+      embeddingsEnqueue.mockClear();
 
       await caller.users.deleteAccount({
         password: "pass1234",
@@ -717,6 +747,17 @@ describe("User Routes", () => {
         .from(users)
         .where(eq(users.id, user.id));
       expect(deletedUser).toHaveLength(0);
+
+      // Verify the user's documents get purged from the search index and
+      // the vector store
+      expect(searchIndexingEnqueue).toHaveBeenCalledWith(
+        { userId: user.id, type: "delete_user" },
+        expect.anything(),
+      );
+      expect(embeddingsEnqueue).toHaveBeenCalledWith(
+        { userId: user.id, type: "delete_user" },
+        expect.anything(),
+      );
     });
 
     test<CustomTestContext>("deleteAccount refuses active Stripe subscription", async ({

@@ -17,9 +17,15 @@ import {
   tagsOnBookmarks,
   users,
 } from "@karakeep/db/schema";
-import { deleteAsset, deleteUserAssets } from "@karakeep/shared-server";
+import {
+  deleteAsset,
+  deleteUserAssets,
+  EmbeddingsQueue,
+  SearchIndexingQueue,
+} from "@karakeep/shared-server";
 import serverConfig from "@karakeep/shared/config";
 import {
+  zUpdateUserProfileSchema,
   zUpdateUserSettingsSchema,
   zUserSettingsSchema,
   zUserBookmarkCountsResponseSchema,
@@ -100,6 +106,9 @@ export class User {
               emailVerified: input.emailVerified ?? false,
               bookmarkQuota: serverConfig.quotas.free.bookmarkLimit,
               storageQuota: serverConfig.quotas.free.assetSizeBytes,
+              // New accounts open the preview. The column default stays
+              // "open_original_link" so existing users keep what they have.
+              bookmarkClickAction: "expand_bookmark_preview",
             })
             .returning()
             .all();
@@ -177,7 +186,38 @@ export class User {
       throw new TRPCError({ code: "NOT_FOUND" });
     }
 
-    await deleteUserAssets({ userId: userId });
+    // The user's bookmarks are cascade deleted from the DB, so no per-bookmark
+    // delete jobs get enqueued for them. Purge their documents from the
+    // search index and the vector store explicitly. The user row is already
+    // gone, so a retry would hit NOT_FOUND: run every cleanup step even if
+    // another one fails, then surface the first failure.
+    const results = await Promise.allSettled([
+      deleteUserAssets({ userId: userId }),
+      SearchIndexingQueue.enqueue(
+        {
+          userId,
+          type: "delete_user",
+        },
+        {
+          idempotencyKey: `delete_user:${userId}`,
+        },
+      ),
+      EmbeddingsQueue.enqueue(
+        {
+          userId,
+          type: "delete_user",
+        },
+        {
+          idempotencyKey: `delete_user:${userId}`,
+        },
+      ),
+    ]);
+    const failure = results.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    if (failure) {
+      throw failure.reason;
+    }
   }
 
   static async deleteAsAdmin(
@@ -284,6 +324,15 @@ export class User {
         curatedTagIds: input.curatedTagIds,
         inferredTagLang: input.inferredTagLang,
       })
+      .where(eq(users.id, this.user.id));
+  }
+
+  async updateProfile(
+    input: z.infer<typeof zUpdateUserProfileSchema>,
+  ): Promise<void> {
+    await this.ctx.db
+      .update(users)
+      .set({ name: input.name })
       .where(eq(users.id, this.user.id));
   }
 
@@ -415,6 +464,34 @@ export class User {
     const monthAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
     const yearAgo = new Date(now.getTime() - 365 * 24 * 60 * 60 * 1000);
 
+    const hostExpr = sql<string>`CASE
+            WHEN ${bookmarkLinks.url} LIKE 'https://%' THEN
+              CASE
+                WHEN INSTR(SUBSTR(${bookmarkLinks.url}, 9), '/') > 0 THEN
+                  SUBSTR(${bookmarkLinks.url}, 9, INSTR(SUBSTR(${bookmarkLinks.url}, 9), '/') - 1)
+                ELSE
+                  SUBSTR(${bookmarkLinks.url}, 9)
+              END
+            WHEN ${bookmarkLinks.url} LIKE 'http://%' THEN
+              CASE
+                WHEN INSTR(SUBSTR(${bookmarkLinks.url}, 8), '/') > 0 THEN
+                  SUBSTR(${bookmarkLinks.url}, 8, INSTR(SUBSTR(${bookmarkLinks.url}, 8), '/') - 1)
+                ELSE
+                  SUBSTR(${bookmarkLinks.url}, 8)
+              END
+            ELSE
+              CASE
+                WHEN INSTR(${bookmarkLinks.url}, '/') > 0 THEN
+                  SUBSTR(${bookmarkLinks.url}, 1, INSTR(${bookmarkLinks.url}, '/') - 1)
+                ELSE
+                  ${bookmarkLinks.url}
+              END
+          END`;
+    const topDomainExpr = sql<string>`CASE
+      WHEN ${hostExpr} LIKE 'www.%' THEN SUBSTR(${hostExpr}, 5)
+      ELSE ${hostExpr}
+    END`;
+
     const [
       [{ numBookmarks }],
       [{ numFavorites }],
@@ -476,62 +553,16 @@ export class User {
         .where(eq(bookmarks.userId, this.user.id))
         .groupBy(bookmarks.type),
 
-      // Top domains
+      // Top domains, with "www." folded into the bare host before the limit.
       this.ctx.db
         .select({
-          domain: sql<string>`CASE
-            WHEN ${bookmarkLinks.url} LIKE 'https://%' THEN
-              CASE
-                WHEN INSTR(SUBSTR(${bookmarkLinks.url}, 9), '/') > 0 THEN
-                  SUBSTR(${bookmarkLinks.url}, 9, INSTR(SUBSTR(${bookmarkLinks.url}, 9), '/') - 1)
-                ELSE
-                  SUBSTR(${bookmarkLinks.url}, 9)
-              END
-            WHEN ${bookmarkLinks.url} LIKE 'http://%' THEN
-              CASE
-                WHEN INSTR(SUBSTR(${bookmarkLinks.url}, 8), '/') > 0 THEN
-                  SUBSTR(${bookmarkLinks.url}, 8, INSTR(SUBSTR(${bookmarkLinks.url}, 8), '/') - 1)
-                ELSE
-                  SUBSTR(${bookmarkLinks.url}, 8)
-              END
-            ELSE
-              CASE
-                WHEN INSTR(${bookmarkLinks.url}, '/') > 0 THEN
-                  SUBSTR(${bookmarkLinks.url}, 1, INSTR(${bookmarkLinks.url}, '/') - 1)
-                ELSE
-                  ${bookmarkLinks.url}
-              END
-          END`,
+          domain: topDomainExpr,
           count: count(),
         })
         .from(bookmarkLinks)
         .innerJoin(bookmarks, eq(bookmarks.id, bookmarkLinks.id))
         .where(eq(bookmarks.userId, this.user.id))
-        .groupBy(
-          sql`CASE
-          WHEN ${bookmarkLinks.url} LIKE 'https://%' THEN
-            CASE
-              WHEN INSTR(SUBSTR(${bookmarkLinks.url}, 9), '/') > 0 THEN
-                SUBSTR(${bookmarkLinks.url}, 9, INSTR(SUBSTR(${bookmarkLinks.url}, 9), '/') - 1)
-              ELSE
-                SUBSTR(${bookmarkLinks.url}, 9)
-            END
-          WHEN ${bookmarkLinks.url} LIKE 'http://%' THEN
-            CASE
-              WHEN INSTR(SUBSTR(${bookmarkLinks.url}, 8), '/') > 0 THEN
-                SUBSTR(${bookmarkLinks.url}, 8, INSTR(SUBSTR(${bookmarkLinks.url}, 8), '/') - 1)
-              ELSE
-                SUBSTR(${bookmarkLinks.url}, 8)
-            END
-          ELSE
-            CASE
-              WHEN INSTR(${bookmarkLinks.url}, '/') > 0 THEN
-                SUBSTR(${bookmarkLinks.url}, 1, INSTR(${bookmarkLinks.url}, '/') - 1)
-              ELSE
-                ${bookmarkLinks.url}
-            END
-        END`,
-        )
+        .groupBy(topDomainExpr)
         .orderBy(desc(count()))
         .limit(10),
 

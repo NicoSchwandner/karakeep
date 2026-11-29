@@ -1,3 +1,7 @@
+# Tracks the latest Node.js 24 release so security fixes land on the next
+# build. Pass --build-arg NODE_VERSION=<x.y.z> to pin an exact release.
+ARG NODE_VERSION=24
+
 ################# Monolith Builder ##############
 FROM rust:1-bookworm AS monolith_builder
 
@@ -13,7 +17,7 @@ RUN apt-get update \
     && cargo install monolith --version "${MONOLITH_VERSION}" --locked
 
 ################# Base Builder ##############
-FROM node:24-slim AS base
+FROM node:${NODE_VERSION}-slim AS base
 
 WORKDIR /app
 ENV PNPM_HOME="/pnpm"
@@ -32,7 +36,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy package files for dependency installation
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .pnpmfile.cjs ./
 COPY apps/cli/package.json ./apps/cli/
 COPY apps/mcp/package.json ./apps/mcp/
 COPY apps/web/package.json ./apps/web/
@@ -107,9 +111,15 @@ FROM base AS mcp_builder
 RUN (cd apps/mcp && pnpm build)
 
 ################# The All-in-one builder ##############
-FROM node:24-slim AS aio_builder
+FROM node:${NODE_VERSION}-slim AS aio_builder
 LABEL org.opencontainers.image.source="https://github.com/karakeep-app/karakeep"
 WORKDIR /app
+
+# The runtime only needs node. The package managers bundled in the base image
+# (npm, corepack, yarn) carry their own dependencies, which vulnerability
+# scanners flag in the image although nothing here runs them.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 ARG SERVER_VERSION=nightly
 ENV SERVER_VERSION=${SERVER_VERSION}
@@ -257,9 +267,13 @@ RUN rm /etc/s6-overlay/s6-rc.d/svc-workers/dependencies.d/init-db-migration \
 ENV USING_LEGACY_SEPARATE_CONTAINERS=true
 
 ################# The cli ##############
-FROM node:24-slim AS cli
+FROM node:${NODE_VERSION}-slim AS cli
 LABEL org.opencontainers.image.source="https://github.com/karakeep-app/karakeep"
 WORKDIR /app
+
+# See aio_builder.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 COPY --from=cli_builder /app/apps/cli/dist/index.mjs apps/cli/index.mjs
 
@@ -271,9 +285,13 @@ ENV SERVER_VERSION=${SERVER_VERSION}
 ENTRYPOINT ["node", "index.mjs"]
 
 ################# MCP server ##############
-FROM node:24-slim AS mcp
+FROM node:${NODE_VERSION}-slim AS mcp
 LABEL org.opencontainers.image.source="https://github.com/karakeep-app/karakeep"
 WORKDIR /app
+
+# See aio_builder.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v* \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 COPY --from=mcp_builder /app/apps/mcp/dist/index.js apps/mcp/index.js
 
